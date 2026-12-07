@@ -161,12 +161,22 @@ pub(crate) struct JocObjectDecoderState {
     core_delay: CoreDelayState,
     input_conditioner: JocInputConditioner,
     input_conditioning_enabled: bool,
+    // User-selected predictor; unlike signal history, this survives resets.
+    sparse_predictor_restart: bool,
     last_frame_matrices: JocObjectMatrices,
     last_sequence_counter: Option<u16>,
     last_configuration: Option<(u8, usize, usize, u32, usize)>,
 }
 
 impl JocObjectDecoderState {
+    pub fn set_sparse_predictor_restart(&mut self, enabled: bool) {
+        // Keep QMF, companion delay and previous matrices continuous. The new
+        // rule is applied when the next sparse parameter point is decoded.
+        self.sparse_predictor_restart = enabled;
+    }
+
+    pub fn sparse_predictor_restart(&self) -> bool { self.sparse_predictor_restart }
+
     pub fn reset(&mut self) {
         self.clear_reconstruction_state();
         self.last_sequence_counter = None;
@@ -387,6 +397,7 @@ impl JocObjectDecoderState {
                 object,
                 joc.channel_count,
                 cumulative_sparse,
+                self.sparse_predictor_restart,
             )?;
             build_object_timeslots(
                 prev_matrix,
@@ -544,6 +555,7 @@ fn decode_parameter_points(
     object: &JocObject,
     channel_count: usize,
     cumulative_sparse: bool,
+    sparse_predictor_restart: bool,
 ) -> Result<(), ParseError> {
     // `mix_matrix` and offsets are persistent decoder scratch. Clear both data
     // point slots every frame so a one-point object can never consume the stale
@@ -622,7 +634,9 @@ fn decode_parameter_points(
                     return Err(ParseError::InvalidHeader("joc_sparse_bands"));
                 }
                 // Unselected channels are zero in the conditioned path. One
-                // scalar and one reconstructed channel carry across bands.
+                // reconstructed channel carries across bands. By default the
+                // scalar does too; the optional comparison policy restarts it
+                // from the sparse offset when the selected input changes.
                 let initial = if cumulative_sparse {
                     center
                 } else {
@@ -643,9 +657,14 @@ fn decode_parameter_points(
                     if channel_index >= channel_count {
                         return Err(ParseError::InvalidHeader("joc_sparse_channel"));
                     }
-                    previous_channel = channel_index;
                     let predictor = if cumulative_sparse {
-                        scalar
+                        if sparse_predictor_restart
+                            && (band_index == 0 || channel_index != previous_channel)
+                        {
+                            sparse_offset
+                        } else {
+                            scalar
+                        }
                     } else if band_index == 0 {
                         sparse_offset
                     } else {
@@ -653,6 +672,7 @@ fn decode_parameter_points(
                     };
                     scalar = (predictor + vector[band_index] as usize) % nquant;
                     quantized[channel_index][band_index] = scalar;
+                    previous_channel = channel_index;
                 }
                 for (channel_index, channel) in quantized.into_iter().enumerate() {
                     for (band_index, value) in channel.into_iter().enumerate() {
@@ -1101,7 +1121,7 @@ mod tests {
 
         let mut mix_matrix = [vec![[1.0; 64]; 5], vec![[2.0; 64]; 5]];
         let mut timeslot_offsets = [0; 2];
-        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &object, 5, false)
+        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &object, 5, false, false)
             .expect("sparse JOC parameter points");
 
         let step = 820.0 / 4096.0;
@@ -1173,7 +1193,7 @@ mod tests {
         let mut prev_matrix = vec![[1.0; 64]];
         let mut mix_matrix = [vec![[9.0; 64]], vec![[9.0; 64]]];
         let mut timeslot_offsets = [9; 2];
-        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &object, 1, false)
+        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &object, 1, false, false)
             .expect("points");
         let mut output = vec![vec![[0.0; 64]]; 4];
         build_object_timeslots(
@@ -1220,7 +1240,7 @@ mod tests {
 
         let mut mix_matrix = [vec![[7.0; 64]], vec![[5.0; 64]]];
         let mut timeslot_offsets = [8, 3];
-        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &current, 1, false)
+        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &current, 1, false, false)
             .expect("current");
 
         assert_eq!(timeslot_offsets, [1, 0]);
@@ -1265,7 +1285,7 @@ mod tests {
 
         let mut mix_matrix = [vec![[0.0; 64]], vec![[0.0; 64]]];
         let mut timeslot_offsets = [0; 2];
-        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &object, 1, false)
+        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &object, 1, false, false)
             .expect("points");
         let mut prev_matrix = vec![[0.0; 64]];
         let mut output = vec![vec![[0.0; 64]]; 1];
@@ -1305,7 +1325,7 @@ mod tests {
 
         let mut mix_matrix = [vec![[0.0; 64]], vec![[0.0; 64]]];
         let mut timeslot_offsets = [0; 2];
-        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &object, 1, false)
+        decode_parameter_points(&mut mix_matrix, &mut timeslot_offsets, &object, 1, false, false)
             .expect("points");
 
         let expected = 820.0 / (4096.0 * 2.0);
@@ -1392,7 +1412,7 @@ mod conditioning_tests {
             };
             let mut matrix = [vec![[99.0; 64]; 5], vec![[99.0; 64]; 5]];
             let mut offsets = [0; 2];
-            decode_parameter_points(&mut matrix, &mut offsets, &object, 5, true).unwrap();
+            decode_parameter_points(&mut matrix, &mut offsets, &object, 5, true, false).unwrap();
             let extra = if table == 0 { 0.0 } else { 2.0 };
             let step = 820.0 / (4096.0 * (1 + table) as f32);
             let selected = [[1, 2, 3], [1, 0, 4]];
@@ -1413,6 +1433,60 @@ mod conditioning_tests {
                 }
             }
         }
+    }
+    #[test]
+    fn sparse_comparison_restarts_only_at_an_input_switch() {
+        for table in [0u8, 1] {
+            let mut object = fixture().1.objects.remove(0);
+            object.bands_index = Some(1);
+            object.bands = 3;
+            object.sparse_coded = true;
+            object.quantization_table = Some(table);
+            object.data = Some(JocObjectData::Sparse {
+                // Input 3, then input 4, then input 4 again (zero delta).
+                channel_indices: vec![vec![3, 1, 0]],
+                vectors: vec![vec![1, 1, 1]],
+            });
+            let mut original = [vec![[0.;64];5], vec![[0.;64];5]];
+            let mut alternate = original.clone();
+            let mut offsets = [0;2];
+            decode_parameter_points(&mut original, &mut offsets, &object, 5, true, false).unwrap();
+            decode_parameter_points(&mut alternate, &mut offsets, &object, 5, true, true).unwrap();
+            // Independent quantized expectations: coarse 51,52,53 vs 51,51,52;
+            // fine 101,102,103 vs 101,101,102. Unselected cells stay zero.
+            let base = if table == 0 { 3. } else { 5. };
+            let step = 820. / (4096. * (1 + table) as f32);
+            for (band, selected) in [3,4,4].into_iter().enumerate() {
+                for channel in 0..5 {
+                    let expected_original = if channel == selected { (base + band as f32)*step } else { 0. };
+                    let expected_alternate = if channel == selected { (base + if band == 2 { 1. } else { 0. })*step } else { 0. };
+                    assert_eq!(original[0][channel][band], expected_original);
+                    assert_eq!(alternate[0][channel][band], expected_alternate);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_sparse_switch_keeps_dense_audio_delay_and_clock_history() {
+        let (core, mut joc) = fixture();
+        let mut original = JocObjectDecoderState::default();
+        let mut switched = JocObjectDecoderState::default();
+        assert!(!switched.sparse_predictor_restart());
+        for seq in 1..70 {
+            joc.sequence_counter = seq;
+            if seq == 31 { switched.set_sparse_predictor_restart(true); }
+            if seq == 45 { switched.set_sparse_predictor_restart(true); } // idempotent
+            if seq == 55 { switched.set_sparse_predictor_restart(false); }
+            assert_eq!(original.decode_frame(&core, &joc).unwrap(), switched.decode_frame(&core, &joc).unwrap());
+            assert_eq!(original.last_frame_matrices(), switched.last_frame_matrices());
+            let mut a = core.clone(); let mut b = core.clone();
+            original.delay_core_frame(&mut a); switched.delay_core_frame(&mut b);
+            assert_eq!(a, b);
+        }
+        switched.set_sparse_predictor_restart(true);
+        switched.reset();
+        assert!(switched.sparse_predictor_restart(), "reset clears signal history, not the chosen policy");
     }
     #[test]
     fn companion_delay_tracks_latency_and_clears_on_policy_switch() {

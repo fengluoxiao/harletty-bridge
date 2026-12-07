@@ -338,6 +338,16 @@ impl Default for ObjectPcmDecoder {
 }
 
 impl ObjectPcmDecoder {
+    /// Compare sparse coefficient prediction on the validated conditioned JOC
+    /// path. Takes effect on future access units without resetting audio state.
+    pub fn set_joc_sparse_predictor_restart(&mut self, enabled: bool) {
+        self.joc_state.set_sparse_predictor_restart(enabled);
+    }
+
+    pub fn joc_sparse_predictor_restart(&self) -> bool {
+        self.joc_state.sparse_predictor_restart()
+    }
+
     /// Create a fresh object decoder.
     pub fn new() -> Self {
         Self::default()
@@ -547,6 +557,20 @@ mod tests {
 
     const JOC_FIXTURE: &[u8] = include_bytes!("../../tests/data/short_packet_independent_joc.bin");
     const NO_JOC_FIXTURE: &[u8] = include_bytes!("../../tests/data/aht_independent_stereo.bin");
+
+    #[test]
+    fn sparse_comparison_preference_survives_reset_and_non_joc_boundaries() {
+        let mut decoder = ObjectPcmDecoder::new();
+        assert!(!decoder.joc_sparse_predictor_restart());
+        decoder.set_joc_sparse_predictor_restart(true);
+        decoder.push_access_unit(JOC_FIXTURE).unwrap();
+        decoder.push_access_unit(NO_JOC_FIXTURE).unwrap();
+        assert!(decoder.joc_sparse_predictor_restart());
+        decoder.reset();
+        assert!(decoder.joc_sparse_predictor_restart());
+        decoder.set_joc_sparse_predictor_restart(false);
+        assert!(!decoder.joc_sparse_predictor_restart());
+    }
 
     #[test]
     fn object_decoder_advances_core_and_resets_joc_on_no_joc_frame() {
