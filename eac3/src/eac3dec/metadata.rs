@@ -111,6 +111,7 @@ pub struct OamdObjectElement {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OamdBlockUpdate {
+    /// Resolved start_sample in PCM samples: sample_offset + 32 * factor.
     pub offset: i16,
     pub ramp_duration: i16,
 }
@@ -854,7 +855,10 @@ fn parse_md_update_info(
     let blocks = read_bits(reader, 3, "num_obj_info_blocks")? as usize + 1;
     let mut updates = Vec::with_capacity(blocks);
     for _ in 0..blocks {
-        let offset = read_bits(reader, 6, "block_offset_factor")? as i16 + sample_offset as i16;
+        // TS 103 420 §5.3.3 / Figure 5: the six-bit field is a factor
+        // of 32 samples; sample_offset itself is already in samples.
+        let factor = read_bits(reader, 6, "block_offset_factor")? as i16;
+        let offset = 32 * factor + i16::from(sample_offset);
         let ramp_duration = match read_bits(reader, 2, "ramp_duration_code")? {
             code @ 0..=2 => RAMP_DURATIONS[code as usize],
             _ => {
@@ -2117,6 +2121,49 @@ mod tests {
             }
         }
         bytes
+    }
+
+    #[test]
+    fn oamd_update_factors_are_32_sample_units_and_keep_ramp_units() {
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 2); // indexed common sample offset
+        push_bits(&mut bits, 2, 2); // 18 samples (not 18 factors)
+        push_bits(&mut bits, 2, 3); // three updates
+        for (factor, ramp_code) in [(0, 0), (1, 1), (47, 2)] {
+            push_bits(&mut bits, factor, 6);
+            push_bits(&mut bits, ramp_code, 2);
+        }
+        let bytes = bits_to_bytes(&bits);
+        let mut reader = BitReader::new(&bytes);
+        reader.set_limit_bits(bits.len());
+        let (common, updates) = parse_md_update_info(&mut reader).unwrap();
+        assert_eq!(common, 18);
+        assert_eq!(updates.iter().map(|u| (u.offset, u.ramp_duration)).collect::<Vec<_>>(),
+            [(18, 0), (50, 512), (1522, 1536)]);
+        assert_eq!(reader.position(), bits.len());
+    }
+
+    #[test]
+    fn oamd_explicit_offset_and_max_factor_do_not_scale_explicit_ramps() {
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 2, 2); // explicit common offset
+        push_bits(&mut bits, 31, 5);
+        push_bits(&mut bits, 1, 3); // two updates
+        push_bits(&mut bits, 63, 6);
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 0, 1); // explicit ramp, already PCM samples
+        push_bits(&mut bits, 777, 11);
+        push_bits(&mut bits, 0, 6);
+        push_bits(&mut bits, 3, 2);
+        push_bits(&mut bits, 1, 1); // indexed ramp
+        push_bits(&mut bits, 15, 4); // 2048 PCM samples
+        let bytes = bits_to_bytes(&bits);
+        let mut reader = BitReader::new(&bytes);
+        reader.set_limit_bits(bits.len());
+        let (_, updates) = parse_md_update_info(&mut reader).unwrap();
+        assert_eq!(updates.iter().map(|u| (u.offset, u.ramp_duration)).collect::<Vec<_>>(),
+            [(2047, 777), (31, 2048)]);
+        assert_eq!(reader.position(), bits.len());
     }
 
     #[test]
